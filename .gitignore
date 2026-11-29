@@ -1,0 +1,16 @@
+__pycache__/
+venv/
+.venv/
+.env
+.env.*
+!.env.example
+config.py
+session/
+*.session*
+*.log
+*.log.*
+backups/
+*.bak*
+*.backup*
+*.before-*
+moved_accounts_*.txt
