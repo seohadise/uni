@@ -4673,6 +4673,26 @@
     "en": "📖 Subscription guide",
     "ar": "📖 دليل الاشتراكات"
   },
+  "menu_group_cleanup": {
+    "fa": "🧹 پاکسازی گروه",
+    "ar": "🧹 تنظيف المجموعة",
+    "en": "🧹 Clean up group"
+  },
+  "menu_group_recovery": {
+    "fa": "خرید رفع فیلتر گروه",
+    "ar": "شراء مساعدة لاستعادة المجموعة",
+    "en": "Buy group recovery assistance"
+  },
+  "menu_account_recovery": {
+    "fa": "رفع فریز اکانت",
+    "ar": "مساعدة لفك تجميد الحساب",
+    "en": "Account unfreeze assistance"
+  },
+  "menu_recovery_orders": {
+    "fa": "سفارش‌های بازیابی من",
+    "ar": "طلبات الاستعادة الخاصة بي",
+    "en": "My recovery orders"
+  },
   "jr_use_joined_prompt": {
     "fa": "برای {count} اکانت سابقه عضویت ثبت شده است. فقط از اعضای فعلی استفاده شود؟ عضویت دوباره بررسی می‌شود.",
     "en": "Membership history exists for {count} account(s). Use only current members? Membership will be checked again.",

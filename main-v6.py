@@ -40,6 +40,10 @@ from telethon.tl.functions.account import (
 )
 from urllib.parse import parse_qs, unquote, urlparse
 
+import group_cleanup
+import recovery_orders
+from service_bot_api import ServiceBotAPI
+
 from config import *
 
 def _proxy_cred_bytes(value) -> bytes:
@@ -328,6 +332,22 @@ async def _block_guard_callback(event):
     except Exception:
         pass
     raise events.StopPropagation
+
+_cleanup_ready = _recovery_ready = False
+
+
+@bot.on(events.NewMessage(incoming=True, func=lambda event: event.is_private))
+async def _route_service_form(event):
+    conv = PENDING_CONVERSATIONS.get(_conv_key(UID(event)))
+    if conv and conv.private_only:
+        await _standard_conversation_router(event)
+
+
+@bot.on(events.NewMessage(incoming=True, func=lambda event: event.is_group))
+async def _observe_cleanup_group_message(event):
+    if _cleanup_ready:
+        await _group_cleanup.maybe_register(event)
+        await _group_cleanup.observe(event)
 
 CTX_TTL = 15 * 60
 EXEC_TTL = 30 * 60
@@ -2381,6 +2401,10 @@ menu_keys = [
     ("buy_normal_subscription", "buy_normal"),
     ("buy_special_subscription", "buy_special"),
     ("menu_subscription_help", "subscription_help"),
+    ("menu_group_cleanup", "group_cleanup"),
+    ("menu_group_recovery", "group_recovery"),
+    ("menu_account_recovery", "account_recovery"),
+    ("menu_recovery_orders", "recovery_orders"),
     ("menu_report_scam", "report_scam"),
     ("menu_report_fake", "report_fake"),
     ("menu_report_profile", "report_profile"),
@@ -10589,6 +10613,7 @@ async def kb_main(uid: int):
                     Button.text(txt(uid, "buy_special_subscription"), resize=True),
                 ],
                 [Button.text(txt(uid, "menu_subscription_help"), resize=True)],
+                [Button.text(txt(uid, "menu_recovery_orders"), resize=True)],
                 [
                     Button.text(txt(uid, "menu_my_credit"), resize=True),
                     Button.text(txt(uid, "menu_referral"), resize=True),
@@ -10625,6 +10650,14 @@ async def kb_main(uid: int):
             Button.text(txt(uid, "menu_ai_email_report"), resize=True),
         ]
         buttons.append(ai_row)
+        buttons.extend([
+            [Button.text(txt(uid, "menu_group_cleanup"), resize=True)],
+            [
+                Button.text(txt(uid, "menu_group_recovery"), resize=True),
+                Button.text(txt(uid, "menu_account_recovery"), resize=True),
+            ],
+            [Button.text(txt(uid, "menu_recovery_orders"), resize=True)],
+        ])
         if can_use_report_manage(uid):
             buttons.append(
                 [Button.text(txt(uid, "menu_report_manage"), resize=True)]
@@ -18158,13 +18191,16 @@ class MenuInterrupt(Exception):
 
 class StandardConversation:
     def __init__(
-        self, client, entity, timeout=120, *, exclusive=True, clear_ctx_on_menu=True
+        self, client, entity, timeout=120, *, exclusive=True, clear_ctx_on_menu=True,
+        private_only=False,
     ):
         self.client = client
         self.entity = entity
         self.timeout = timeout
         self.exclusive = exclusive
         self.clear_ctx_on_menu = clear_ctx_on_menu
+        self.private_only = private_only
+        self.prompt_id = None
         self.key = _conv_key(entity)
         self.queue = asyncio.Queue(maxsize=1)
         self.active = False
@@ -18212,7 +18248,7 @@ class StandardConversation:
         return await self.get_response()
 
 def standard_conversation(
-    entity=None, *, timeout=120, exclusive=True, clear_ctx_on_menu=True
+    entity=None, *, timeout=120, exclusive=True, clear_ctx_on_menu=True, private_only=False
 ):
     return StandardConversation(
         bot,
@@ -18220,6 +18256,7 @@ def standard_conversation(
         timeout=timeout,
         exclusive=exclusive,
         clear_ctx_on_menu=clear_ctx_on_menu,
+        private_only=private_only,
     )
 
 def conv_cancel_buttons(uid, back_data=None):
@@ -18240,6 +18277,10 @@ async def conv_cancel_handler(event):
     back_data = b"start_menu"
     if raw.startswith(b"conv_cancel:"):
         back_data = raw.split(b":", 1)[1] or b"start_menu"
+    current = PENDING_CONVERSATIONS.get(key)
+    if current and current.private_only:
+        await event.answer()
+        raise events.StopPropagation
     conv = PENDING_CONVERSATIONS.pop(key, None)
     await ctx_pop(uid)
     if conv and conv.active:
@@ -18477,6 +18518,8 @@ async def _standard_conversation_router(event):
     conv = PENDING_CONVERSATIONS.get(key)
     if not conv or not conv.active:
         return
+    if conv.private_only and (not event.is_private or getattr(event, "out", False)):
+        return
     # Never swallow native chat-picker service messages
     try:
         if _is_requested_peer_action(getattr(getattr(event, "message", None), "action", None)):
@@ -18563,7 +18606,10 @@ async def main_menu_text_handler(event: events.NewMessage.Event):
             raise events.StopPropagation
         return
 
-    if action not in ("language",) and not await ensure_force_join(event, uid):
+    service_actions = {"group_cleanup", "group_recovery", "account_recovery", "recovery_orders"}
+    if action in service_actions and not event.is_private:
+        raise events.StopPropagation
+    if action not in ("language", "recovery_orders") and not await ensure_force_join(event, uid):
         raise events.StopPropagation
 
     if action in PANEL_PERMISSION_ACTIONS and not has_panel_permission(uid, action):
@@ -18615,6 +18661,15 @@ async def main_menu_text_handler(event: events.NewMessage.Event):
         await start_purchase(event, "special")
     elif action == "subscription_help":
         await show_subscription_help(event, uid)
+    elif action in service_actions:
+        if action == "group_cleanup" and _cleanup_ready:
+            await _group_cleanup.show(event)
+        elif action == "recovery_orders" and _recovery_ready:
+            await _recovery_orders.show_orders(event)
+        elif action in {"group_recovery", "account_recovery"} and _recovery_ready:
+            await _recovery_orders.offer(event, action.split("_", 1)[0])
+        else:
+            await event.respond("این بخش موقتاً در دسترس نیست.")
     elif action == "report_scam":
         await wizard_scam(event)
     elif action == "report_fake":
@@ -18928,6 +18983,9 @@ def _stars_request(payload, uid: int, amount: int):
 async def stars_precheckout_update(update):
     if not isinstance(update, types.UpdateBotPrecheckoutQuery):
         return
+    if _recovery_ready and recovery_orders.is_recovery_payload(update.payload):
+        await _recovery_orders.precheckout(update)
+        return
     req = _stars_request(update.payload, update.user_id, update.total_amount)
     valid = bool(
         req and req.get("status") == "pending_stars" and update.currency == "XTR"
@@ -18955,6 +19013,10 @@ async def stars_payment_received(update):
     uid = int(getattr(peer, "user_id", 0) or 0)
     if not uid:
         logger.warning("stars payment arrived without user_id")
+        return
+    if _recovery_ready and recovery_orders.is_recovery_payload(act.payload):
+        if isinstance(msg.peer_id, types.PeerUser) and not msg.out:
+            await _recovery_orders.payment_received(uid, act)
         return
     req = _stars_request(act.payload, uid, act.total_amount)
     if not req:
@@ -21453,6 +21515,7 @@ def build_admin_buttons(uid):
         [Button.inline("⭐ تعرفه‌های استارز", b"starscfg:menu")],
         [Button.inline("⭐ موجودی استارز ربات", b"stars_balance:show")],
         [Button.inline("📖 ویرایش راهنمای اشتراک‌ها", b"subhelp:menu")],
+        [Button.inline("مدیریت سفارش‌های بازیابی", b"rec:admin")],
         [Button.inline(txt(uid, "admin_crypto_pay"), b"crypto_menu")],
         [Button.inline(txt(uid, "admin_referral"), b"ref_menu")],
         [Button.inline(txt(uid, "admin_report_limit"), b"rlim:menu")],
@@ -25968,6 +26031,8 @@ async def callback_admin(event):
     parts = raw.split("=", 1)
     key = parts[0]
     val = parts[1] if len(parts) > 1 else ""
+    if key.startswith(("gclean:", "rec:", "svcform:")):
+        return
     if key in ("broadcast", "bc_yes", "bc_no", "admin_send_msg") or key.startswith(
         "bc_"
     ):
@@ -27977,11 +28042,13 @@ def main():
         except Exception as e:
             logger.warning("reseller resume on boot: %s", e)
     loop = bot.loop
+    _initialize_recovery_orders()
     if not loop.run_until_complete(acquire_instance_lock()):
         logger.critical(
             "another instance of this bot is still running with the same token; stop it first"
         )
         raise SystemExit(1)
+    _initialize_group_cleanup()
     logger.info("Reporter bot is running…")
     bg_tasks = [
         loop.create_task(daily_reminder_task()),
@@ -29465,6 +29532,89 @@ async def _members_only_runtime_peer(uid, sess, ctx, cli):
     # it must never cancel other independently verified members or add accounts.
     logger.warning("members-only runtime skip uid=%s sess=%s status=%s reason=%s", uid, sess, result.get("status"), result.get("reason"))
     return None
+
+async def _ask_service_text(event, prompt, limit):
+    uid = UID(event)
+    try:
+        async with standard_conversation(uid, private_only=True, clear_ctx_on_menu=False) as conv:
+            message = await conv.send_message(
+                prompt, buttons=[[Button.inline(txt(uid, "cancel_btn"), b"svcform:cancel")]],
+                parse_mode=None, link_preview=False,
+            )
+            conv.prompt_id = message.id
+            response = await conv.get_response()
+    except MenuInterrupt:
+        return None
+    except asyncio.TimeoutError:
+        await event.respond("مهلت پاسخ تمام شد. دوباره از منو شروع کنید.")
+        return None
+    value = (response.raw_text or "").strip()
+    length = len(value.encode("utf-16-le")) // 2
+    if not response.is_private or response.sender_id != uid or not 0 < length <= limit:
+        await event.respond(f"پاسخ را همین‌جا در یک پیام متنی حداکثر {limit} نویسه‌ای بفرستید.")
+        return None
+    return value
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^svcform:cancel$"))
+async def _cancel_service_form(event):
+    if event.is_private:
+        key = _conv_key(UID(event))
+        conv = PENDING_CONVERSATIONS.get(key)
+        if conv and conv.active and conv.private_only and conv.prompt_id == event.message_id:
+            PENDING_CONVERSATIONS.pop(key)
+            conv.active = False
+            if not conv.queue.empty():
+                conv.queue.get_nowait()
+            conv.queue.put_nowait(MenuInterrupt())
+            await event.answer("لغو شد.")
+            raise events.StopPropagation
+        await event.answer("این فرم دیگر باز نیست.")
+    raise events.StopPropagation
+
+
+_service_bot_api = ServiceBotAPI(bot_token)
+_group_cleanup = group_cleanup.GroupCleanup(
+    bot, db, _service_bot_api, has_access, _ask_service_text, _parse_target,
+)
+_recovery_orders = recovery_orders.RecoveryOrders(
+    bot, db, _service_bot_api, has_access, is_admin, lambda: ADMIN_IDS, _ask_service_text,
+)
+
+
+def _initialize_group_cleanup():
+    global _cleanup_ready
+    try:
+        _group_cleanup.initialize()
+        _cleanup_ready = True
+    except Exception:
+        logger.exception("Group cleanup initialization failed")
+
+
+def _initialize_recovery_orders():
+    global _recovery_ready
+    try:
+        _recovery_orders.initialize()
+        _recovery_ready = True
+    except Exception:
+        logger.exception("Recovery order initialization failed")
+
+
+@bot.on(events.CallbackQuery(pattern=group_cleanup.CALLBACK_PATTERN))
+async def _group_cleanup_callback(event):
+    if _cleanup_ready:
+        await _group_cleanup.callback(event)
+    else:
+        await event.answer("پاکسازی موقتاً در دسترس نیست.", alert=True)
+
+
+@bot.on(events.CallbackQuery(pattern=recovery_orders.CALLBACK_PATTERN))
+async def _recovery_order_callback(event):
+    if _recovery_ready:
+        await _recovery_orders.callback(event)
+    else:
+        await event.answer("سفارش‌ها موقتاً در دسترس نیستند.", alert=True)
+
 
 if __name__ == "__main__":
     main()
