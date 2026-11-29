@@ -6,7 +6,7 @@ import httpx
 from bson import ObjectId
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
-from telethon import Button, events, functions
+from telethon import Button, errors, events, functions
 
 from service_bot_api import BotAPIError
 
@@ -25,7 +25,11 @@ FIELDS = {
     "instructions": ("راهنمای ارسال ایمیل", 350),
     "completion": ("پیام تکمیل سفارش", 350),
 }
+RECEIPT_PRICE = ("قیمت کارت‌به‌کارت به تومان (۰ برای توقف فروش)", 10)
 STATUS = {
+    "awaiting_receipt": "منتظر تصویر رسید",
+    "receipt_review": "منتظر تایید رسید",
+    "receipt_rejected": "رسید تایید نشد",
     "paid": "پرداخت‌شده، منتظر توضیحات",
     "submitted": "در انتظار بررسی ادمین",
     "completed": "انجام شد",
@@ -33,8 +37,8 @@ STATUS = {
 PAYLOAD_PREFIX = b"recovery_stars:"
 CALLBACK_PATTERN = (
     rb"^rec:(?:(?:orders|queue|archive)(?::\d{1,5})?|admin|config:(?:group|account)"
-    rb"|set:(?:group|account):(?:price|description|email|subject|body|instructions|completion)"
-    rb"|(?:pay|details|view|reply|review):[0-9a-f]{24})$"
+    rb"|set:(?:group|account):(?:price|description|email|subject|body|instructions|completion)|set:account:receipt_price"
+    rb"|(?:pay|receipt|approve_receipt|reject_receipt|details|view|reply|review):[0-9a-f]{24})$"
 )
 
 
@@ -63,13 +67,14 @@ def _payload_id(payload):
 
 
 class RecoveryOrders:
-    def __init__(self, bot, db, api, has_access, is_admin, admin_ids, ask_text):
+    def __init__(self, bot, db, api, has_access, is_admin, admin_ids, ask_text, ask_receipt=None):
         self.bot = bot
         self.api = api
         self.has_access = has_access
         self.is_admin = is_admin
         self.admin_ids = admin_ids
         self.ask_text = ask_text
+        self.ask_receipt = ask_receipt
         self.settings = db["settings"]
         self.orders = db["recovery_orders"]
 
@@ -91,16 +96,24 @@ class RecoveryOrders:
         cfg = self._config(kind)
         buttons = [[_button("سفارش‌های من", "orders")]]
         title = SERVICES[kind]
-        if not cfg.get("price"):
+        manual = kind == "account"
+        price = cfg.get("receipt_price" if manual else "price")
+        bank = (self.settings.find_one({"key": "bank_info"}) or {}).get("value", {}) if manual else {}
+        if not price or (manual and not bank.get("card_number")):
             await event.respond(f"فروش «{title}» فعلاً فعال نیست.", buttons=buttons)
             return
         now = _now()
         rid = self.orders.insert_one({
-            "user_id": uid, "kind": kind, "terms": cfg, "status": "quoted",
+            "user_id": uid, "kind": kind, "terms": cfg,
+            "status": "awaiting_receipt" if manual else "quoted",
             "expires_at": now + timedelta(hours=24),
             "purge_at": now + timedelta(days=30),
+            **({"payment_method": "receipt", "bank": bank} if manual else {}),
         }).inserted_id
-        buttons.insert(0, [_button(f"پرداخت {cfg['price']} استارز", f"pay:{rid}")])
+        if manual:
+            await self._view(event, rid)
+            return
+        buttons.insert(0, [_button(f"پرداخت {price} استارز", f"pay:{rid}")])
         await event.respond(
             f"{title}\n\n{cfg.get('description') or ''}\n\nهزینه: {cfg['price']} استارز\n"
             "بعد از پرداخت، موضوع و توضیحات سفارش را بفرستید تا ادمین بررسی کند. "
@@ -202,10 +215,63 @@ class RecoveryOrders:
             log.warning("Recovery order notification to %s failed (%s)", uid, type(exc).__name__)
             return False
 
+    async def _receipt(self, event, rid):
+        query = {
+            "_id": rid, "user_id": event.sender_id, "status": "awaiting_receipt",
+            "expires_at": {"$gt": _now()},
+        }
+        if not self.orders.find_one(query):
+            await event.respond("مهلت ارسال این رسید گذشته یا رسید قبلا ثبت شده است.")
+            return
+        message_id = await self.ask_receipt(
+            event, "عکس رسید را بفرستید. رمز کارت، کد ورود و رمز تلگرام را نفرستید.",
+        )
+        if message_id is None:
+            return
+        query["expires_at"]["$gt"] = _now()
+        if not self.orders.update_one(
+            query,
+            {"$set": {"status": "receipt_review", "receipt_message_id": message_id, "receipt_at": _now()},
+             "$unset": {"purge_at": ""}},
+        ).modified_count:
+            await event.respond("رسید ثبت نشد. مهلت و وضعیت سفارش را بررسی کنید.")
+            return
+        await event.respond("رسید ثبت شد. منتظر تایید پرداخت توسط ادمین باشید.")
+        for uid in list(self.admin_ids()):
+            await self._notify(
+                uid, f"رسید سفارش رفع فریز برای بررسی آماده است.\nشناسه سفارش: {rid}",
+                [[_button("بررسی رسید", f"review:{rid}")]],
+            )
+
+    async def _decide_receipt(self, event, rid, approved):
+        if not self.is_admin(event.sender_id):
+            return
+        order = self.orders.find_one_and_update(
+            {"_id": rid, "status": "receipt_review", "payment_method": "receipt"},
+            {"$set": {
+                "status": "paid" if approved else "receipt_rejected",
+                "receipt_reviewed_by": event.sender_id, "receipt_reviewed_at": _now(),
+            }},
+            return_document=ReturnDocument.AFTER,
+        )
+        if not order:
+            await event.respond("این رسید قبلا بررسی شده است.")
+            return
+        if approved:
+            await self._notify(
+                order["user_id"], "پرداخت تایید شد. نام کاربری و توضیح مشکل را بفرستید تا سفارش ثبت شود.",
+                [[_button("ثبت توضیحات سفارش", f"details:{rid}")]],
+            )
+        else:
+            await self._notify(
+                order["user_id"], f"رسید سفارش {rid} تایید نشد. برای پیگیری با ادمین تماس بگیرید.",
+            )
+        await event.respond("نتیجه بررسی رسید ثبت شد.")
+
     async def show_orders(self, event, section="orders", page=0):
         admin = section != "orders"
         if section == "queue":
-            query = {"status": {"$in": ["submitted", "paid"]}}
+            query = {"status": {"$in": ["submitted", "paid", "receipt_review"]}}
             sort = [("status", -1), ("_id", 1)]
             heading = "صف سفارش‌ها"
         elif section == "archive":
@@ -256,15 +322,43 @@ class RecoveryOrders:
             await event.respond("سفارش پیدا نشد.")
             return
         state = row["status"]
+        manual = row.get("payment_method") == "receipt"
+        cost = f"{row['terms']['receipt_price']:,} تومان" if manual else f"{row['terms']['price']} استارز"
         summary = (
             f"سفارش «{SERVICES[row['kind']]}»\nشناسهٔ سفارش: {rid}\n"
-            f"وضعیت: {STATUS[state]}\nهزینه: {row['terms']['price']} استارز"
+            f"وضعیت: {STATUS[state]}\nهزینه: {cost}"
         )
         if admin:
-            summary += f"\nشناسهٔ کاربر: {row['user_id']}\nشناسهٔ تراکنش: {row['charge_id']}"
+            summary += f"\nشناسهٔ کاربر: {row['user_id']}"
+            if row.get("charge_id"):
+                summary += f"\nشناسهٔ تراکنش: {row['charge_id']}"
         if row.get("details"):
             summary += f"\n\nموضوع و توضیحات کاربر\n{row['details']}"
         buttons = None
+        if state == "awaiting_receipt" and not admin:
+            if row["expires_at"].replace(tzinfo=timezone.utc) <= _now():
+                summary += "\nمهلت این سفارش گذشته است. اگر پرداخت کرده‌اید، با ادمین تماس بگیرید."
+            else:
+                bank = row["bank"]
+                description = row["terms"].get("description")
+                if description:
+                    summary += f"\n\n{description}\n"
+                summary += f"\nشماره کارت: {bank['card_number']}\nصاحب کارت: {bank.get('card_holder', '')}"
+                summary += "\nبعد از پرداخت، تصویر رسید را بفرستید. تصمیم دربارهٔ رفع محدودیت با تلگرام است."
+                buttons = [[_button("ارسال رسید", f"receipt:{rid}")]]
+        if state == "receipt_review" and admin:
+            try:
+                receipt = await self.bot.get_messages(row["user_id"], ids=row["receipt_message_id"])
+            except (errors.RPCError, ValueError):
+                receipt = None
+            if receipt and receipt.photo:
+                await event.respond(file=receipt.media)
+                summary += "\nقبل از تایید، مبلغ و شماره پیگیری را با تراکنش بانکی تطبیق دهید."
+                buttons = [[_button("تایید پرداخت", f"approve_receipt:{rid}"),
+                            _button("رد رسید", f"reject_receipt:{rid}")]]
+            else:
+                summary += "\nتصویر رسید در دسترس نیست."
+                buttons = [[_button("رد رسید", f"reject_receipt:{rid}")]]
         if admin and state == "submitted":
             buttons = [[_button("پاسخ و تکمیل سفارش", f"reply:{rid}")]]
         if not admin and state == "paid":
@@ -280,7 +374,11 @@ class RecoveryOrders:
             await event.respond("در حال حاضر نمی‌توانید برای این سفارش توضیح ثبت کنید.")
             return
         details = await self.ask_text(
-            event, "موضوع و توضیحات را در یک پیام بفرستید. رمز عبور یا کد ورود نفرستید.", 1200,
+            event,
+            "نام کاربری و توضیح مشکل را در یک پیام بفرستید. کد ورود و رمز را نفرستید."
+            if row["kind"] == "account" else
+            "موضوع و توضیحات را در یک پیام بفرستید. رمز عبور یا کد ورود نفرستید.",
+            1200,
         )
         if details is None:
             return
@@ -297,7 +395,7 @@ class RecoveryOrders:
                 f"شناسهٔ کاربر: {row['user_id']}\n\nموضوع و توضیحات\n{details}",
                 [[_button("بررسی و پاسخ", f"review:{rid}")]],
             )
-        await event.respond("توضیحات ثبت شد. ادمین سفارشتان را بررسی می‌کند.")
+        await event.respond("سفارش شما ثبت شد. لطفا تا بررسی ادمین صبور باشید.")
 
     async def _reply(self, event, rid):
         query = {"_id": rid, "status": "submitted"}
@@ -328,16 +426,19 @@ class RecoveryOrders:
 
     async def _show_config(self, event, kind):
         cfg = self._config(kind)
-        buttons = [[_button(label, f"set:{kind}:{key}")] for key, (label, _) in FIELDS.items()]
+        fields = {**FIELDS, "receipt_price": RECEIPT_PRICE} if kind == "account" else FIELDS
+        buttons = [[_button(label, f"set:{kind}:{key}")] for key, (label, _) in fields.items()]
         summary = [SERVICES[kind]]
-        for key, (label, _) in FIELDS.items():
+        for key, (label, _) in fields.items():
             summary.append(f"{label}\n{cfg.get(key) or 'تنظیم نشده'}")
         await event.respond("\n\n".join(summary), buttons=buttons, parse_mode=None, link_preview=False)
 
     async def _set_config(self, event, kind, key):
-        label, limit = FIELDS[key]
+        label, limit = RECEIPT_PRICE if key == "receipt_price" else FIELDS[key]
         if key == "price":
             prompt = "قیمت را به استارز بفرستید. برای توقف خریدهای جدید، ۰ بفرستید."
+        elif key == "receipt_price":
+            prompt = "مبلغ کارت‌به‌کارت را به تومان بفرستید. برای توقف فروش ۰ بفرستید."
         else:
             prompt = f"{label} را بفرستید. برای پاک کردن متن قبلی، «-» بفرستید."
         value = await self.ask_text(event, prompt, limit)
@@ -346,6 +447,11 @@ class RecoveryOrders:
         if key == "price":
             if not re.fullmatch(r"\d{1,5}", value):
                 await event.respond("قیمت باید یک عدد صحیح بین ۰ و ۹۹۹۹۹ استارز باشد.")
+                return
+            value = int(value)
+        elif key == "receipt_price":
+            if not re.fullmatch(r"\d{1,10}", value):
+                await event.respond("مبلغ را با عدد و به تومان بفرستید.")
                 return
             value = int(value)
         elif value == "-":
@@ -368,7 +474,8 @@ class RecoveryOrders:
         if not event.is_private:
             raise events.StopPropagation
         _, action, *args = event.data.decode().split(":")
-        if action in {"admin", "queue", "archive", "config", "set", "review", "reply"}:
+        if action in {"admin", "queue", "archive", "config", "set", "review", "reply",
+                      "approve_receipt", "reject_receipt"}:
             if not self.is_admin(event.sender_id):
                 await event.answer("دسترسی ادمین لازم است.", alert=True)
                 raise events.StopPropagation
@@ -387,6 +494,10 @@ class RecoveryOrders:
             await self._view(event, ObjectId(args[0]), admin=action == "review")
         elif action == "pay":
             await self._invoice(event, ObjectId(args[0]))
+        elif action == "receipt":
+            await self._receipt(event, ObjectId(args[0]))
+        elif action in {"approve_receipt", "reject_receipt"}:
+            await self._decide_receipt(event, ObjectId(args[0]), action == "approve_receipt")
         elif action == "details":
             await self._details(event, ObjectId(args[0]))
         elif action == "reply":

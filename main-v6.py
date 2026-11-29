@@ -18200,6 +18200,7 @@ class StandardConversation:
         self.exclusive = exclusive
         self.clear_ctx_on_menu = clear_ctx_on_menu
         self.private_only = private_only
+        self.accept_receipt = False
         self.prompt_id = None
         self.key = _conv_key(entity)
         self.queue = asyncio.Queue(maxsize=1)
@@ -18530,6 +18531,7 @@ async def _standard_conversation_router(event):
         pctx = await ctx_get(uid)
         if (
             pctx
+            and not getattr(conv, "accept_receipt", False)
             and pctx.get("mode") == "purchase"
             and pctx.get("awaiting_receipt")
             and _is_image_receipt(event)
@@ -29533,10 +29535,11 @@ async def _members_only_runtime_peer(uid, sess, ctx, cli):
     logger.warning("members-only runtime skip uid=%s sess=%s status=%s reason=%s", uid, sess, result.get("status"), result.get("reason"))
     return None
 
-async def _ask_service_text(event, prompt, limit):
+async def _ask_service_reply(event, prompt, *, accept_receipt=False):
     uid = UID(event)
     try:
         async with standard_conversation(uid, private_only=True, clear_ctx_on_menu=False) as conv:
+            conv.accept_receipt = accept_receipt
             message = await conv.send_message(
                 prompt, buttons=[[Button.inline(txt(uid, "cancel_btn"), b"svcform:cancel")]],
                 parse_mode=None, link_preview=False,
@@ -29548,12 +29551,31 @@ async def _ask_service_text(event, prompt, limit):
     except asyncio.TimeoutError:
         await event.respond("مهلت پاسخ تمام شد. دوباره از منو شروع کنید.")
         return None
+    if response.is_private and response.sender_id == uid:
+        return response
+    return None
+
+
+async def _ask_service_text(event, prompt, limit):
+    response = await _ask_service_reply(event, prompt)
+    if response is None:
+        return None
     value = (response.raw_text or "").strip()
     length = len(value.encode("utf-16-le")) // 2
-    if not response.is_private or response.sender_id != uid or not 0 < length <= limit:
+    if not 0 < length <= limit:
         await event.respond(f"پاسخ را همین‌جا در یک پیام متنی حداکثر {limit} نویسه‌ای بفرستید.")
         return None
     return value
+
+
+async def _ask_service_receipt(event, prompt):
+    response = await _ask_service_reply(event, prompt, accept_receipt=True)
+    if response is None:
+        return None
+    if not response.photo:
+        await event.respond("رسید را به صورت عکس بفرستید و دوباره دکمه ارسال رسید را بزنید.")
+        return None
+    return response.id
 
 
 @bot.on(events.CallbackQuery(pattern=rb"^svcform:cancel$"))
@@ -29579,6 +29601,7 @@ _group_cleanup = group_cleanup.GroupCleanup(
 )
 _recovery_orders = recovery_orders.RecoveryOrders(
     bot, db, _service_bot_api, has_access, is_admin, lambda: ADMIN_IDS, _ask_service_text,
+    _ask_service_receipt,
 )
 
 

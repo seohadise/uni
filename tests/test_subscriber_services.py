@@ -10,6 +10,7 @@ from bson import ObjectId
 from telethon import events, functions, types
 
 import recovery_orders
+from cleanup_history import cleanup_history
 from group_cleanup import GroupCleanup
 from recovery_orders import PAYLOAD_PREFIX, RecoveryOrders
 from service_bot_api import BotAPIError
@@ -180,6 +181,67 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.service.settings.update_one.assert_called_with(
                 {"_id": expected_id}, {"$set": {"key": "recovery_group", "value.price": 60}}, upsert=True,
             )
+
+
+    async def test_receipt_is_reviewed_before_details_are_unlocked(self):
+        buyer = SimpleNamespace(sender_id=2, respond=AsyncMock())
+        admin = SimpleNamespace(sender_id=1, respond=AsyncMock())
+        self.service.ask_receipt = AsyncMock(return_value=77)
+        self.service.orders.find_one.return_value = {"_id": self.rid}
+        self.service.orders.update_one.return_value.modified_count = 1
+        await self.service._receipt(buyer, self.rid)
+        query, change = self.service.orders.update_one.call_args.args
+        self.assertEqual(query["user_id"], 2)
+        self.assertEqual(query["status"], "awaiting_receipt")
+        self.assertEqual(change["$set"]["receipt_message_id"], 77)
+        self.assertEqual(change["$set"]["status"], "receipt_review")
+        await self.service._decide_receipt(buyer, self.rid, True)
+        self.service.orders.find_one_and_update.assert_not_called()
+
+        self.service.is_admin.return_value = True
+        self.service.orders.find_one_and_update.side_effect = [{"user_id": 2}, None]
+        await self.service._decide_receipt(admin, self.rid, True)
+        await self.service._decide_receipt(admin, self.rid, True)
+        self.assertEqual(
+            self.service.orders.find_one_and_update.call_args.args[0],
+            {"_id": self.rid, "status": "receipt_review", "payment_method": "receipt"},
+        )
+        self.assertEqual(self.bot.send_message.await_count, 2)
+        self.assertEqual(self.bot.send_message.await_args.args[0], 2)
+
+
+class HistoryCleanupTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.client = client = AsyncMock()
+        client.get_entity.return_value = types.Channel(
+            id=42, title="Test group", photo=types.ChatPhotoEmpty(), date=datetime.now(timezone.utc),
+            megagroup=True,
+        )
+        client.get_messages.return_value = [SimpleNamespace(id=8)]
+        client.return_value = SimpleNamespace(
+            participant=types.ChannelParticipantCreator(2, types.ChatAdminRights()),
+        )
+
+        async def messages(*args, **kwargs):
+            yield SimpleNamespace(id=8)
+
+        client.iter_messages = messages
+
+    async def test_preview_and_cancel_do_not_delete_history(self):
+        client = self.client
+        await cleanup_history(client, "@test_group")
+        await cleanup_history(client, "@test_group", execute=True, confirm=lambda prompt: "cancel")
+        self.assertEqual(client.await_count, 2)
+        self.assertTrue(all(isinstance(a.args[0], functions.channels.GetParticipantRequest)
+                            for a in client.await_args_list))
+
+    async def test_confirmation_sends_only_the_visible_history_boundary(self):
+        await cleanup_history(self.client, "@test_group", execute=True,
+                              confirm=lambda prompt: "DELETE -1000000000042 8")
+        request = self.client.await_args.args[0]
+        self.assertIsInstance(request, functions.channels.DeleteHistoryRequest)
+        self.assertEqual(request.max_id, 8)
+        self.assertTrue(request.for_everyone)
 
 
 class ServiceRoutingTests(unittest.IsolatedAsyncioTestCase):
