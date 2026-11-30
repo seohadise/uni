@@ -1,4 +1,6 @@
 import members_only_guard as _members_guard
+import service_orders
+from group_cleanup import GroupCleanup
 import asyncio
 import base64
 import datetime
@@ -10041,7 +10043,11 @@ async def ctx_get(uid: int) -> dict | None:
 async def ctx_set(uid: int, ctx: dict):
     dump = _ctx_dumpable(ctx)
     # Card-to-card payments can take longer than the normal 15-minute wizard TTL.
-    ttl = 24 * 3600 if ctx.get("mode") in ("purchase", "select_package") else CTX_TTL
+    mode = ctx.get("mode")
+    awaiting_payment = mode in ("purchase", "select_package") or (
+        mode == "support_services" and ctx.get("step") == "receipt"
+    )
+    ttl = 24 * 3600 if awaiting_payment else CTX_TTL
     await redis.set(f"ctx:{uid}", json.dumps(dump, ensure_ascii=False), ex=ttl)
 
 async def ctx_pop(uid: int):
@@ -10596,7 +10602,7 @@ async def kb_main(uid: int):
                 [Button.text(txt(uid, "language_button"), resize=True)],
             ]
         )
-        return buttons
+        return buttons + service_orders.user_buttons()
 
     else:
         buttons = []
@@ -10644,7 +10650,7 @@ async def kb_main(uid: int):
         )
         buttons.append([Button.text(txt(uid, "language_button"), resize=True)])
 
-        return buttons
+        return buttons + service_orders.user_buttons(cleanup=True)
 
 _REPORT_KIND_FA = {
     "msg": "ریپورت پیام",
@@ -18138,7 +18144,7 @@ def is_menu_or_command(event) -> bool:
         return False
     if text.replace("ي", "ی") in ("تمدید", "تمدید استارز", "تمدید اشتراک", "🔄 تمدید اشتراک"):
         return True
-    if text.startswith("/"):
+    if text.startswith("/") or text in service_orders.ENTRY_LABELS:
         return True
     return text in MENU_ACTIONS_MAP or normalize_menu_text(text) in MENU_ACTIONS_MAP
 
@@ -18470,8 +18476,22 @@ def _is_image_receipt(event) -> bool:
             return True
     return False
 
+async def interrupt_standard_conversation(uid):
+    conv = PENDING_CONVERSATIONS.pop(_conv_key(uid), None)
+    if not conv or not conv.active:
+        return
+    conv.active = False
+    if conv.clear_ctx_on_menu:
+        await ctx_pop(uid)
+    if conv.queue.full():
+        conv.queue.get_nowait()
+    conv.queue.put_nowait(MenuInterrupt())
+    await asyncio.sleep(0.05)
+
 @bot.on(events.NewMessage)
 async def _standard_conversation_router(event):
+    if not event.is_private:
+        return
     uid = UID(event)
     key = _conv_key(uid)
     conv = PENDING_CONVERSATIONS.get(key)
@@ -18495,19 +18515,7 @@ async def _standard_conversation_router(event):
     except Exception:
         pass
     if is_menu_or_command(event):
-        PENDING_CONVERSATIONS.pop(key, None)
-        conv.active = False
-        if conv.clear_ctx_on_menu:
-            await ctx_pop(uid)
-        try:
-            conv.queue.put_nowait(MenuInterrupt())
-        except asyncio.QueueFull:
-            try:
-                conv.queue.get_nowait()
-                conv.queue.put_nowait(MenuInterrupt())
-            except Exception:
-                pass
-        await asyncio.sleep(0.05)
+        await interrupt_standard_conversation(uid)
         return
     try:
         conv.queue.put_nowait(event)
@@ -18521,6 +18529,15 @@ async def _standard_conversation_router(event):
         except Exception:
             pass
     raise events.StopPropagation
+
+service_orders.ServiceOrders(
+    bot, db, GroupCleanup(redis, bot_token),
+    admins=ADMIN_IDS, has_access=has_access, ensure_join=ensure_force_join,
+    bank_info=get_bank_info, ctx_get=ctx_get, ctx_set=ctx_set, ctx_pop=ctx_pop,
+    interrupt_conversation=interrupt_standard_conversation,
+    is_menu_or_command=is_menu_or_command, logger=logger,
+)
+
 
 async def menu_safe_response(conv):
 
@@ -21450,6 +21467,7 @@ def build_admin_buttons(uid):
             ),
         ],
         [Button.inline(txt(uid, "admin_set_bank"), b"set_bank")],
+        [Button.inline("مدیریت خدمات رفع فیلتر و رفع فریز", b"sv:admin")],
         [Button.inline("⭐ تعرفه‌های استارز", b"starscfg:menu")],
         [Button.inline("⭐ موجودی استارز ربات", b"stars_balance:show")],
         [Button.inline("📖 ویرایش راهنمای اشتراک‌ها", b"subhelp:menu")],
